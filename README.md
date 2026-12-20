@@ -27,19 +27,19 @@ omlx-add mlx-community/Qwen3-8B-4bit           # download, symlink, restart
 omlx-add mlx-community/some-model --no-restart  # download and symlink only
 ```
 
-Handles the full workflow: `hf download` → find snapshot hash → symlink into `~/.omlx/models/` → restart oMLX (if managed via Homebrew).
+Handles the full workflow: `hf download` → find snapshot hash → symlink into `~/.omlx/models/` → restart oMLX with `omlx restart` and wait for it to come back.
 
-Some HuggingFace models require authentication. Run `huggingface-cli login` first if you hit access errors.
+Some HuggingFace models require authentication. Run `hf auth login` first if you hit access errors.
 
 #### Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMLX_MODELS_DIR` | `~/.omlx/models` | Where oMLX looks for model directories |
-| `OMLX_HOME` | `~/.omlx` | Base oMLX config directory (used by omlx-top for stats, settings and logs); `OMLX_BASE_PATH` also works |
+| `OMLX_HOME` | `~/.omlx` | Base oMLX config directory (used by omlx-top for stats, settings and logs, and by omlx-add for the server port); `OMLX_BASE_PATH` also works |
 | `OMLX_API_KEY` | key in `settings.json` (local server only) | API key omlx-top sends to the server |
 | `OMLX_LOG` | `~/.omlx/logs/server.log` | Log file omlx-top reads for recent activity |
-| `HF_CACHE_DIR` | `~/.cache/huggingface/hub` | HuggingFace download cache |
+| `HF_CACHE_DIR` | `$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub` | HuggingFace download cache |
 
 ## Installation
 

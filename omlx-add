@@ -7,14 +7,27 @@
 #
 # Environment variables:
 #   OMLX_MODELS_DIR  — model directory (default: ~/.omlx/models)
-#   HF_CACHE_DIR     — HuggingFace cache (default: ~/.cache/huggingface/hub)
+#   HF_CACHE_DIR     — HuggingFace cache (default: $HF_HUB_CACHE, $HF_HOME/hub,
+#                      or ~/.cache/huggingface/hub)
+#   OMLX_HOME        — oMLX config directory, for the server port (default: ~/.omlx)
 #
 # By default, restarts oMLX after adding. Use --no-restart to skip.
 
 set -euo pipefail
 
 MODELS_DIR="${OMLX_MODELS_DIR:-$HOME/.omlx/models}"
-CACHE_DIR="${HF_CACHE_DIR:-$HOME/.cache/huggingface/hub}"
+CACHE_DIR="${HF_CACHE_DIR:-${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}}"
+SETTINGS="${OMLX_HOME:-${OMLX_BASE_PATH:-$HOME/.omlx}}/settings.json"
+RESTART_TIMEOUT=60
+
+# Print the process ID of the oMLX server answering on this machine, if any.
+# /health needs no API key, and answers while pinned models are still loading.
+server_pid() {
+    local port
+    port="${OMLX_PORT:-$(plutil -extract server.port raw -o - "$SETTINGS" 2>/dev/null)}" || port=8000
+    curl -s --noproxy '*' --max-time 2 "http://localhost:$port/health" 2>/dev/null |
+        sed -nE 's/.*"pid": *([0-9]+).*/\1/p' || true
+}
 
 # --- Argument handling ---
 
@@ -29,7 +42,9 @@ if [[ $# -lt 1 ]] || [[ "$1" == "--help" ]] || [[ "$1" == "-h" ]]; then
     echo ""
     echo "Environment variables:"
     echo "  OMLX_MODELS_DIR  Model directory (default: ~/.omlx/models)"
-    echo "  HF_CACHE_DIR     HuggingFace cache (default: ~/.cache/huggingface/hub)"
+    echo "  HF_CACHE_DIR     HuggingFace cache (default: \$HF_HUB_CACHE, \$HF_HOME/hub,"
+    echo "                   or ~/.cache/huggingface/hub)"
+    echo "  OMLX_HOME        oMLX config directory, for the server port (default: ~/.omlx)"
     if [[ $# -ge 1 ]]; then exit 0; else exit 1; fi
 fi
 
@@ -57,10 +72,10 @@ fi
 # --- Download ---
 
 echo "Downloading $MODEL_PATH..."
-if ! hf download "$MODEL_PATH"; then
+if ! hf download "$MODEL_PATH" --cache-dir "$CACHE_DIR"; then
     echo "Error: failed to download $MODEL_PATH" >&2
     echo "Check that the model exists and you have network access." >&2
-    echo "Some models require authentication: run 'huggingface-cli login' first." >&2
+    echo "Some models require authentication: run 'hf auth login' first." >&2
     exit 1
 fi
 
@@ -105,15 +120,30 @@ echo "Linked $MODEL_NAME -> $SNAPSHOT_PATH"
 
 # --- Restart ---
 
-if [[ "$RESTART" == true ]]; then
-    if command -v brew &>/dev/null && brew services list 2>/dev/null | grep -q omlx; then
-        echo "Restarting oMLX..."
-        brew services restart jundot/omlx/omlx
-        sleep 3
-        echo "Done. Model available as: $MODEL_NAME"
-    else
-        echo "Done. Restart oMLX manually to make the model available."
-    fi
-else
+if [[ "$RESTART" == false ]]; then
     echo "Done. Restart oMLX to make the model available."
+    exit 0
 fi
+
+OLD_PID="$(server_pid)"
+echo "Restarting oMLX..."
+if ! omlx restart; then
+    echo "Error: $MODEL_NAME is linked, but oMLX could not be restarted." >&2
+    echo "Restart it manually to make the model available." >&2
+    exit 1
+fi
+
+# 'omlx restart' can return before the server is back, so wait for a new process.
+DEADLINE=$((SECONDS + RESTART_TIMEOUT))
+while ((SECONDS < DEADLINE)); do
+    NEW_PID="$(server_pid)"
+    if [[ -n "$NEW_PID" && "$NEW_PID" != "$OLD_PID" ]]; then
+        echo "Done. Model available as: $MODEL_NAME"
+        exit 0
+    fi
+    sleep 0.5
+done
+
+echo "Error: $MODEL_NAME is linked, but oMLX did not come back within ${RESTART_TIMEOUT}s." >&2
+echo "Check its log: ~/.omlx/logs/server.log" >&2
+exit 1

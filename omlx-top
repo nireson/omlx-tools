@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import plistlib
+import re
 import select
 import subprocess
 import sys
@@ -20,6 +21,8 @@ import termios
 import threading
 import time
 import tty
+import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import timedelta
 from pathlib import Path
@@ -38,13 +41,134 @@ from rich.text import Text
 # Helpers
 # ---------------------------------------------------------------------------
 
-def fetch_json(url: str, timeout: float = 2.0) -> dict | None:
-    """Fetch JSON from *url*, returning ``None`` on any failure."""
+def omlx_home() -> Path:
+    """Return the oMLX base directory."""
+    return Path(os.path.expanduser(
+        os.environ.get("OMLX_HOME")
+        or os.environ.get("OMLX_BASE_PATH")
+        or "~/.omlx"
+    ))
+
+
+def load_settings_section(name: str) -> dict[str, Any]:
+    """Return one section of oMLX's settings.json, or ``{}`` if unavailable."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return json.loads(r.read())
+        section = json.loads((omlx_home() / "settings.json").read_text())[name]
+        return section if isinstance(section, dict) else {}
     except Exception:
+        return {}
+
+
+def normalize_url(url: str) -> str:
+    """Validate *url* and rebuild it from its parsed parts.
+
+    urllib.request decodes hosts differently from urlsplit, so an odd URL could
+    pass the loopback check yet connect elsewhere. Allowing only plain hosts
+    keeps the two in agreement. Raises ``ValueError`` if *url* is unacceptable.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise ValueError("must start with http:// or https://")
+    host = parts.hostname or ""
+    if re.fullmatch(r"[0-9a-f:.]*:[0-9a-f:.]*", host):
+        host = f"[{host}]"
+    elif not re.fullmatch(r"[a-z0-9._-]+", host):
+        raise ValueError("missing or invalid host")
+    port = parts.port  # raises ValueError if out of range
+    netloc = host if port is None else f"{host}:{port}"
+    if parts.netloc.lower().rstrip(":") != netloc or parts.query or parts.fragment:
+        raise ValueError("expected http://host:port")
+    if not re.fullmatch(r"[!-~]*", parts.path):
+        raise ValueError("invalid characters in path")
+    return f"{parts.scheme}://{netloc}{parts.path.rstrip('/')}"
+
+
+def is_loopback(url: str) -> bool:
+    """True if *url* points at this machine."""
+    return urllib.parse.urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
+
+
+def resolve_api_key(base_url: str) -> str | None:
+    """Find the API key to use for *base_url*.
+
+    ``OMLX_API_KEY`` is used for any server. The key in the local
+    settings.json is only ever used for a server on this machine, so it
+    can't leak to a remote ``--url``.
+    """
+    key = os.environ.get("OMLX_API_KEY", "").strip()
+    if not key and is_loopback(base_url):
+        key = load_settings_section("auth").get("api_key")
+    return key.strip() or None if isinstance(key, str) else None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: urllib would forward the API key to the new host."""
+
+    def redirect_request(self, *_args, **_kwargs):
         return None
+
+
+class OmlxClient:
+    """Minimal JSON client for the oMLX HTTP API."""
+
+    def _rejected_message(self) -> str:
+        return (
+            f"oMLX server at {self.base_url} rejected the API key\n"
+            "Set OMLX_API_KEY to the server's key and restart omlx-top"
+        )
+
+    def __init__(self, base_url: str):
+        self.base_url = base_url = normalize_url(base_url)
+        handlers: list[Any] = [NoRedirect()]
+        if is_loopback(base_url) or base_url.startswith("http://"):
+            # To a proxy, "localhost" is the proxy's own machine, and plain
+            # HTTP would show it the key in clear text.
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._rejected_key: str | None = None
+        self._opener = urllib.request.build_opener(*handlers)
+
+    def fetch(self, path: str, timeout: float = 2.0) -> tuple[dict | None, str | None]:
+        """GET *path*, returning ``(data, None)`` or ``(None, error message)``."""
+        try:
+            # Resolved per request so a changed key is picked up while running.
+            key = resolve_api_key(self.base_url)
+            if key and not re.fullmatch(r"[!-~]+", key):
+                return None, "The oMLX API key contains invalid characters"
+            if key and key == self._rejected_key:
+                return None, self._rejected_message()
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
+            req = urllib.request.Request(self.base_url + path, headers=headers)
+            with self._opener.open(req, timeout=timeout) as r:
+                body = r.read()
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code == 401 and key:
+                # oMLX locks out remote clients that keep sending a bad key,
+                # so don't resend it on every refresh.
+                if not is_loopback(self.base_url):
+                    self._rejected_key = key
+                return None, self._rejected_message()
+            if e.code == 401:
+                return None, (
+                    f"oMLX server at {self.base_url} requires an API key\n"
+                    "Set OMLX_API_KEY to the server's key"
+                )
+            if e.code == 429:
+                return None, (
+                    f"oMLX server at {self.base_url} is refusing requests for now\n"
+                    "(HTTP 429: too many attempts with a wrong API key?)"
+                )
+            return None, f"oMLX server at {self.base_url} returned HTTP {e.code}"
+        except Exception:
+            # Don't show exception text: it can include the header value.
+            return None, f"Cannot connect to oMLX server at {self.base_url}"
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            data = None
+        if not isinstance(data, dict):
+            return None, f"Unexpected response from {self.base_url} (is it oMLX?)"
+        return data, None
 
 
 def fmt_bytes(n: int) -> str:
@@ -214,16 +338,36 @@ def get_system_stats() -> dict[str, Any]:
     return stats
 
 
-def get_recent_activity(model_name: str, max_lines: int = 15) -> list[str]:
+def get_log_path() -> Path:
+    """Locate the oMLX server log.
+
+    Current versions write requests to ``server.log`` in the log directory and
+    keep only warnings in the Homebrew service log, which older versions used.
+    """
+    if override := os.environ.get("OMLX_LOG"):
+        return Path(os.path.expanduser(override))
+    log_dir = (
+        os.environ.get("OMLX_LOG_DIR")
+        or load_settings_section("logging").get("log_dir")
+        or omlx_home() / "logs"
+    )
+    path = Path(os.path.expanduser(str(log_dir))) / "server.log"
+    return path if os.path.exists(path) else Path("/opt/homebrew/var/log/omlx.log")
+
+
+def get_recent_activity(model_name: str, max_lines: int = 15) -> list[Text]:
     """Parse the oMLX log for recent activity related to a specific model.
 
     Returns a list of formatted log lines (most recent last).
     """
-    log_path = Path(os.environ.get("OMLX_LOG", "/opt/homebrew/var/log/omlx.log"))
-    if not log_path.exists():
+    try:
+        log_path = get_log_path()
+    except ValueError:  # unusable characters in a configured path
+        return []
+    if not os.path.exists(log_path):
         return []
 
-    lines: list[str] = []
+    lines: list[Text] = []
     try:
         # Read last chunk of log (avoid reading entire file)
         with open(log_path, "rb") as f:
@@ -252,12 +396,17 @@ def get_recent_activity(model_name: str, max_lines: int = 15) -> list[str]:
                     # Shorten timestamp to HH:MM:SS
                     if " " in ts:
                         ts = ts.split(" ")[-1]
-                    msg = parts[2].strip()
+                    # Drop the "INFO - [request-id] - " prefix
+                    msg = re.sub(r"^[A-Z]+ - (\[[^\]]*\] - )?", "", parts[2].strip())
                     # Clean up common prefixes
                     msg = msg.replace("Chat completion request received: ", "req: ")
                     msg = msg.replace("Chat completion: ", "done: ")
                     msg = msg.replace(f"model={model_name}, ", "")
-                    lines.append(f"[dim]{ts}[/] {msg}")
+                    # Log text is untrusted: no markup, no control characters
+                    ts, msg = (
+                        "".join(c for c in t if c.isprintable()) for t in (ts, msg)
+                    )
+                    lines.append(Text.assemble((ts, "dim"), " ", msg, "\n"))
     except Exception:
         pass
 
@@ -299,7 +448,7 @@ class StatsCollector:
 
 def load_model_stats() -> dict[str, Any]:
     """Load per-model performance stats from oMLX's persisted stats file."""
-    stats_path = Path(os.environ.get("OMLX_HOME", Path.home() / ".omlx")) / "stats.json"
+    stats_path = omlx_home() / "stats.json"
     try:
         with open(stats_path) as f:
             data = json.load(f)
@@ -587,9 +736,9 @@ def build_detail_view(
     info.add_column("Value")
 
     info.add_row("Status", Text(status_str, style=status_style))
-    info.add_row("Architecture", model.get("config_model_type", "?"))
-    info.add_row("Engine", model.get("engine_type", "?"))
-    info.add_row("Type", model.get("model_type", "?"))
+    info.add_row("Architecture", Text(str(model.get("config_model_type", "?"))))
+    info.add_row("Engine", Text(str(model.get("engine_type", "?"))))
+    info.add_row("Type", Text(str(model.get("model_type", "?"))))
     info.add_row("Estimated Size", fmt_bytes(model.get("estimated_size", 0)))
     info.add_row("Pinned", "Yes" if pinned else "No")
 
@@ -634,7 +783,7 @@ def build_detail_view(
     activity_text = Text()
     if activity:
         for line in activity:
-            activity_text.append_text(Text.from_markup(line + "\n"))
+            activity_text.append_text(line)
     else:
         activity_text.append("No recent activity", style="dim")
 
@@ -648,7 +797,7 @@ def build_detail_view(
     layout["detail"].update(
         Panel(
             info,
-            title=f"[bold cyan]{name}[/]",
+            title=Text(name, style="bold cyan"),
             border_style="cyan",
             padding=(0, 2),
         )
@@ -671,7 +820,7 @@ def build_detail_view(
 # ---------------------------------------------------------------------------
 
 def build_display(
-    base_url: str,
+    client: OmlxClient,
     sys_stats: dict[str, Any],
     selected: int = 0,
     detail_model: str | None = None,
@@ -680,15 +829,25 @@ def build_display(
 
     Returns the model list so the caller can track selection bounds.
     """
-    status = fetch_json(f"{base_url}/api/status")
-    models_data = fetch_json(f"{base_url}/v1/models/status")
+    status, error = client.fetch("/api/status")
+    models_data = None
+    if status is not None:
+        models_data, error = client.fetch("/v1/models/status")
+    if not error:
+        models = models_data.get("models")
+        if "version" not in status or not (
+            isinstance(models, list) and all(
+                isinstance(m, dict) and isinstance(m.get("id"), str) for m in models
+            )
+        ):
+            error = f"Unexpected response from {client.base_url} (is it oMLX?)"
     model_perf = load_model_stats()
     model_list = get_model_list(models_data)
 
-    if not status:
+    if error:
         panel = Panel(
             Text(
-                f"Cannot connect to oMLX server at {base_url}",
+                error,
                 style="bold red",
                 justify="center",
             ),
@@ -735,7 +894,10 @@ def main() -> None:
     args = parser.parse_args()
 
     console = Console()
-    base_url = args.url.rstrip("/")
+    try:
+        client = OmlxClient(args.url)
+    except ValueError as e:
+        parser.error(f"invalid --url: {e}")
 
     selected = 0
     detail_model: str | None = None
@@ -749,7 +911,7 @@ def main() -> None:
     with raw_input:
         try:
             display, model_list = build_display(
-                base_url, collector.latest, selected, detail_model,
+                client, collector.latest, selected, detail_model,
             )
             with Live(display, console=console, refresh_per_second=4, screen=True) as live:
                 last_refresh = time.time()
@@ -788,7 +950,7 @@ def main() -> None:
 
                     if needs_update:
                         display, model_list = build_display(
-                            base_url, collector.latest, selected, detail_model,
+                            client, collector.latest, selected, detail_model,
                         )
                         if model_list:
                             selected = min(selected, len(model_list) - 1)

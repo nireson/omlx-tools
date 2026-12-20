@@ -16,6 +16,8 @@ omlx-top -n 5                         # 5-second refresh interval
 
 Per-model performance data is read from `~/.omlx/stats.json`, which oMLX updates automatically.
 
+Recent oMLX versions require an API key (checked with 0.8.7). For a server on this machine, omlx-top reads the key from `~/.omlx/settings.json`. For a remote server, set `OMLX_API_KEY`; the local key is never sent to another host.
+
 ### omlx-add
 
 Download an MLX model from HuggingFace and register it with oMLX in one step.
@@ -34,7 +36,9 @@ Some HuggingFace models require authentication. Run `huggingface-cli login` firs
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMLX_MODELS_DIR` | `~/.omlx/models` | Where oMLX looks for model directories |
-| `OMLX_HOME` | `~/.omlx` | Base oMLX config directory (used by omlx-top for stats) |
+| `OMLX_HOME` | `~/.omlx` | Base oMLX config directory (used by omlx-top for stats, settings and logs); `OMLX_BASE_PATH` also works |
+| `OMLX_API_KEY` | key in `settings.json` (local server only) | API key omlx-top sends to the server |
+| `OMLX_LOG` | `~/.omlx/logs/server.log` | Log file omlx-top reads for recent activity |
 | `HF_CACHE_DIR` | `~/.cache/huggingface/hub` | HuggingFace download cache |
 
 ## Installation
